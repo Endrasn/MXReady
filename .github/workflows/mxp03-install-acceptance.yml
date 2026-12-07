@@ -1,0 +1,86 @@
+name: MXP-03 installation acceptance
+
+on:
+  push:
+    branches: [ci/mxp03-install-3e315d3]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "3e315d366acd5900b27d1625e7363aa67c8c7604"
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Verify candidate source
+        run: >-
+          python -c "import subprocess;
+          assert subprocess.check_output(['git','rev-parse','HEAD']).decode().strip() == '3e315d366acd5900b27d1625e7363aa67c8c7604'"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: python -m pip install -c packaging/runtime-constraints.txt -e ".[dev]"
+      - run: python -m ruff check src scripts tests packaging
+      - run: python -m ruff format --check src scripts tests packaging
+      - run: python -m mypy
+      - run: python -m pytest tests/integration tests/backend/test_serve_cli.py
+      - run: python scripts/build_release.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-candidate
+          path: dist/
+          retention-days: 7
+
+  install:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+        python: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: "3e315d366acd5900b27d1625e7363aa67c8c7604"
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Verify candidate source
+        run: >-
+          python -c "import subprocess;
+          assert subprocess.check_output(['git','rev-parse','HEAD']).decode().strip() == '3e315d366acd5900b27d1625e7363aa67c8c7604'"
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-candidate
+          path: dist
+      - name: Install and restart with the default user data directory
+        run: >-
+          python scripts/smoke_release.py --dist dist
+          --evidence-dir evidence/online --candidate-commit 3e315d366acd5900b27d1625e7363aa67c8c7604
+      - name: Prepare matching offline dependencies
+        run: >-
+          python -c "import glob,subprocess,sys;
+          subprocess.run([sys.executable,'-m','pip','download','--only-binary=:all:',
+          '--constraint','packaging/runtime-constraints.txt',
+          '--dest','wheelhouse',*glob.glob('dist/*.whl')],check=True)"
+      - name: Check missing dependencies and install without a package index
+        run: >-
+          python scripts/smoke_release.py --dist dist --wheelhouse wheelhouse
+          --evidence-dir evidence/offline --candidate-commit 3e315d366acd5900b27d1625e7363aa67c8c7604
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installation-evidence-${{ matrix.os }}-python-${{ matrix.python }}
+          path: evidence/
+          retention-days: 30
+
