@@ -10,6 +10,8 @@ import platform
 import re
 from collections.abc import Sequence
 from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
 
 FIXTURE_ID = "dense-causal-b1-h2-l3-d64-fp16-v1"
 SHAPE = (1, 2, 3, 64)
@@ -17,6 +19,9 @@ SCALE = 0.125
 ATOL = 0.002
 RTOL = 0.002
 UNAVAILABLE_OR_FAILED = 3
+BENCHMARK_WARMUP = 5
+BENCHMARK_REPEATS = 20
+METRIC_ERRORS = (AttributeError, OSError, RuntimeError, TypeError, ValueError)
 
 # The values are exactly representable in FP16. The unused Q/K dimensions are zero.
 Q = tuple(
@@ -101,6 +106,111 @@ def _compare(
     }
 
 
+def _matches_output(output, device, dtype) -> bool:
+    return output.device == device and output.dtype == dtype and tuple(output.shape) == SHAPE
+
+
+def _metric_error(step: str, error: Exception) -> dict:
+    return {
+        "status": "unsupported" if isinstance(error, NotImplementedError) else "failed",
+        "step": step,
+        "error_type": type(error).__name__,
+    }
+
+
+def _benchmark(result: dict, torch, device, forward) -> None:
+    benchmark = result["benchmark"]
+    sync = getattr(torch.cuda, "synchronize", None)
+    if not callable(sync):
+        unavailable = {"status": "unsupported", "step": "synchronize", "reason": "api-unavailable"}
+        benchmark.update(latency=unavailable, memory=unavailable)
+        return
+
+    def require_output(output) -> None:
+        if not _matches_output(output, device, torch.float16):
+            raise ValueError("Unexpected benchmark output device, dtype, or shape")
+
+    try:
+        sync(device)
+        for _ in range(BENCHMARK_WARMUP):
+            require_output(forward())
+        sync(device)
+    except METRIC_ERRORS as error:
+        failure = _metric_error("warmup", error)
+        benchmark.update(latency=failure, memory=failure)
+        return
+
+    try:
+        samples_ns = []
+        for _ in range(BENCHMARK_REPEATS):
+            start = perf_counter_ns()
+            output = forward()
+            try:
+                sync(device)
+                elapsed = perf_counter_ns() - start
+                require_output(output)
+            finally:
+                del output
+            if elapsed <= 0:
+                raise ValueError("Host clock did not advance")
+            samples_ns.append(elapsed)
+        result["timing_ms"] = {
+            "min": min(samples_ns) / 1e6,
+            "median": median(samples_ns) / 1e6,
+            "max": max(samples_ns) / 1e6,
+        }
+        benchmark["latency"] = {"status": "measured"}
+    except METRIC_ERRORS as error:
+        benchmark["latency"] = _metric_error("timed-sample", error)
+
+    memory_allocated = getattr(torch.cuda, "memory_allocated", None)
+    reset_peak = getattr(torch.cuda, "reset_peak_memory_stats", None)
+    max_allocated = getattr(torch.cuda, "max_memory_allocated", None)
+    if not all(callable(api) for api in (memory_allocated, reset_peak, max_allocated)):
+        benchmark["memory"] = {
+            "status": "unsupported",
+            "step": "allocator-api",
+            "reason": "api-unavailable",
+        }
+        return
+
+    # A separate forward keeps allocator calls out of the latency samples.
+    step = "pre-memory-sync"
+    try:
+        sync(device)
+        step = "read-baseline"
+        baseline = memory_allocated(device)
+        if type(baseline) is not int or baseline < 0:
+            raise ValueError("Invalid allocated-memory baseline")
+        if baseline == 0:
+            benchmark["memory"] = {
+                "status": "unsupported",
+                "step": step,
+                "reason": "live-inputs-not-counted",
+            }
+            return
+        step = "reset-peak"
+        reset_peak(device)
+        if max_allocated(device) != baseline:
+            raise ValueError("Allocated-memory peak did not reset to baseline")
+        step = "memory-forward"
+        output = forward()
+        sync(device)
+        require_output(output)
+        step = "read-peak"
+        peak = max_allocated(device)
+        if type(peak) is not int or peak < baseline:
+            raise ValueError("Invalid allocated-memory peak")
+        result["peak_memory_bytes"] = peak
+        benchmark["memory"] = {
+            "status": "measured",
+            "baseline_allocated_bytes": baseline,
+            "peak_delta_bytes": peak - baseline,
+        }
+    except METRIC_ERRORS as error:
+        benchmark["memory"] = _metric_error(step, error)
+
+
 def _run_sdpa(result: dict, requested: str, expected_device_name: str | None) -> int:
     try:
         import torch
@@ -113,6 +223,9 @@ def _run_sdpa(result: dict, requested: str, expected_device_name: str | None) ->
         torch_cuda=getattr(torch.version, "cuda", None),
         torch_hip=getattr(torch.version, "hip", None),
     )
+    maca_version = getattr(torch.version, "maca", None)
+    if isinstance(maca_version, str) and re.fullmatch(r"[0-9][A-Za-z0-9.+_-]{0,63}", maca_version):
+        result["environment"]["torch_maca"] = maca_version
     operator = getattr(torch.nn.functional, "scaled_dot_product_attention", None)
     if not callable(operator):
         result["reason"] = "sdpa-unavailable"
@@ -135,12 +248,12 @@ def _run_sdpa(result: dict, requested: str, expected_device_name: str | None) ->
             q, k, v = (
                 torch.tensor([data], dtype=torch.float16, device=device) for data in (Q, K, V)
             )
-            output = operator(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True, scale=SCALE)
-            if (
-                output.device != device
-                or output.dtype != torch.float16
-                or tuple(output.shape) != SHAPE
-            ):
+
+            def forward():
+                return operator(q, k, v, attn_mask=None, dropout_p=0.0, is_causal=True, scale=SCALE)
+
+            output = forward()
+            if not _matches_output(output, device, torch.float16):
                 result.update(execution_status="failed", reason="unexpected-output")
                 return UNAVAILABLE_OR_FAILED
             # The host copy waits for the result and is used only for comparison.
@@ -156,6 +269,15 @@ def _run_sdpa(result: dict, requested: str, expected_device_name: str | None) ->
         executed_device=str(output.device),
         comparison=_compare(actual, reference_output()),
     )
+    if "benchmark" in result:
+        del output
+        try:
+            with torch.inference_mode():
+                _benchmark(result, torch, device, forward)
+        except METRIC_ERRORS as error:
+            failure = _metric_error("benchmark-context", error)
+            result["benchmark"].update(latency=failure, memory=failure)
+            result.update(timing_ms=None, peak_memory_bytes=None)
     return int(result["comparison"]["status"] == "failed")
 
 
@@ -168,6 +290,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "--device", required=True, help="cpu or an explicit cuda index such as cuda:0"
     )
     sdpa.add_argument("--expect-device-name", help="Required substring of the CUDA device name")
+    sdpa.add_argument("--benchmark", action="store_true", help="Measure latency and memory on CUDA")
     args = parser.parse_args(argv)
     device = args.device if args.action == "sdpa" else None
     if device is not None:
@@ -177,6 +300,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             device == "cpu" or not args.expect_device_name.strip()
         ):
             parser.error("--expect-device-name must be nonblank and used with cuda:<index>")
+        if device == "cpu" and args.benchmark:
+            parser.error("--benchmark requires cuda:<index>")
 
     fixture = json.dumps(
         {"case": CASE, "q": Q, "k": K, "v": V}, sort_keys=True, separators=(",", ":")
@@ -204,6 +329,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         result["reference_output_bhld"] = reference_output()
         status = 0
     else:
+        if args.benchmark:
+            result["benchmark"] = {
+                "scope": "sdpa-forward-with-resident-inputs",
+                "warmup_runs": BENCHMARK_WARMUP,
+                "timed_runs": BENCHMARK_REPEATS,
+                "latency": {"status": "not-run", "reason": "numerical-execution-incomplete"},
+                "memory": {"status": "not-run", "reason": "numerical-execution-incomplete"},
+            }
         status = _run_sdpa(result, device, args.expect_device_name)
     print(json.dumps(result, ensure_ascii=False, allow_nan=False))
     return status
